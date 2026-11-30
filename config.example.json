@@ -1,0 +1,20 @@
+{
+  "ical_urls": [
+    "https://calendar.google.com/calendar/ical/DEINE_KALENDER_ID/private-DEIN_GEHEIMER_SCHLUESSEL/basic.ics"
+  ],
+  "timezone": "Europe/Berlin",
+  "width": 800,
+  "height": 480,
+  "days": 7,
+  "output": "calendar.png",
+  "title": "Wochenkalender",
+  "hide_past_events": true,
+  "holiday_state": "NW",
+  "weather": {
+    "enabled": true,
+    "city": "Köln-Nippes",
+    "latitude": 50.96545,
+    "longitude": 6.95314,
+    "refresh_hour": 6
+  }
+}
