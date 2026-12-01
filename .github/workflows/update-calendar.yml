@@ -2,7 +2,9 @@ name: Update E-Ink Calendar
 
 on:
   schedule:
-    - cron: "0,30 5-22 * * *"
+    - cron: "30 4 * * *"
+    - cron: "0 11 * * *"
+    - cron: "0 17 * * *"
   workflow_dispatch:
 
 permissions:
