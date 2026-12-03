@@ -66,6 +66,9 @@ class DailyWeather:
     code: int
     description: str
     icon: str
+    rain_window: str = "Kein Regen heute"
+    hourly_temps: tuple[tuple[int, float], ...] = ()
+    hourly_rain: tuple[tuple[int, float, int], ...] = ()
 
 
 def load_font(size: int, bold: bool = False) -> ImageFont.FreeTypeFont | ImageFont.ImageFont:
@@ -165,10 +168,31 @@ def build_demo_events(today: date, tz: ZoneInfo) -> list[CalendarEvent]:
     ]
 
 
+def format_rain_window(hourly_rain: list[tuple[int, float, int]], max_prob: int) -> str:
+    """Summarize hours with likely rain into a concise German time window."""
+    wet_hours = sorted({h for h, mm, prob in hourly_rain if mm >= 0.1 or prob >= 45})
+    if not wet_hours:
+        return "Kein Regen heute" if max_prob < 35 else f"Regen {max_prob}% (leicht)"
+    if len(wet_hours) >= 12:
+        return "Öfter Regen heute"
+
+    ranges: list[tuple[int, int]] = []
+    start = prev = wet_hours[0]
+    for h in wet_hours[1:]:
+        if h == prev + 1:
+            prev = h
+        else:
+            ranges.append((start, prev + 1))
+            start = prev = h
+    ranges.append((start, prev + 1))
+    parts = [f"{s:02d}–{min(e, 24):02d}" for s, e in ranges[:2]]
+    return "Regen ca. " + " & ".join(parts) + " Uhr"
+
+
 def build_demo_weather(today: date) -> dict[date, DailyWeather]:
     """Create realistic 7-day sample weather data for demo mode."""
     samples = [
-        (4.0, 11.0, 20, 14.0, "partly-cloudy-day"),
+        (4.0, 11.0, 65, 14.0, "partly-cloudy-day"),
         (5.0, 12.0, 65, 18.0, "rain"),
         (3.0, 9.0, 10, 9.0, "clear-day"),
         (2.0, 10.0, 5, 8.0, "clear-day"),
@@ -176,11 +200,16 @@ def build_demo_weather(today: date) -> dict[date, DailyWeather]:
         (1.0, 7.0, 30, 12.0, "cloudy"),
         (0.0, 6.0, 15, 10.0, "partly-cloudy-day"),
     ]
+    demo_temps = tuple((h, 4.0 + 7.0 * max(0.0, 1.0 - abs(h - 14) / 10.0)) for h in range(24))
+    demo_rain = tuple((h, 0.4 if 14 <= h <= 16 else 0.0, 65 if 14 <= h <= 16 else 10) for h in range(24))
     result: dict[date, DailyWeather] = {}
     for idx, (tmin, tmax, pop, wind, icon_key) in enumerate(samples):
         day = today + timedelta(days=idx)
         desc, icon = BRIGHTSKY_ICON_MAP.get(icon_key, ("Wechselhaft", "partly"))
-        result[day] = DailyWeather(day, tmin, tmax, pop, wind, 0, desc, icon)
+        h_temps = demo_temps if idx == 0 else ()
+        h_rain = demo_rain if idx == 0 else ()
+        rw = format_rain_window(list(h_rain), pop) if idx == 0 else ""
+        result[day] = DailyWeather(day, tmin, tmax, pop, wind, 0, desc, icon, rw, h_temps, h_rain)
     return result
 
 
@@ -263,6 +292,16 @@ def parse_brightsky(payload: dict, tz: ZoneInfo) -> dict[date, DailyWeather]:
         if max_prob == 0 and precip_mm >= 0.2:
             max_prob = 70
 
+        hourly_temps: list[tuple[int, float]] = []
+        hourly_rain: list[tuple[int, float, int]] = []
+        for e in entries:
+            h = datetime.fromisoformat(e["timestamp"]).astimezone(tz).hour
+            if e.get("temperature") is not None:
+                hourly_temps.append((h, float(e["temperature"])))
+            mm = float(e.get("precipitation") or 0.0)
+            prob = int(e.get("precipitation_probability") or e.get("precipitation_probability_6h") or 0)
+            hourly_rain.append((h, mm, prob))
+
         daytime_icons = [
             e.get("icon")
             for e in entries
@@ -281,6 +320,9 @@ def parse_brightsky(payload: dict, tz: ZoneInfo) -> dict[date, DailyWeather]:
             code=0,
             description=desc,
             icon=icon,
+            rain_window=format_rain_window(hourly_rain, max_prob),
+            hourly_temps=tuple(sorted(hourly_temps)),
+            hourly_rain=tuple(sorted(hourly_rain)),
         )
     return result
 
@@ -337,6 +379,57 @@ def events_for_day(events: list[CalendarEvent], day: date, tz: ZoneInfo, now: da
     return result
 
 
+def draw_hourly_chart(
+    draw: ImageDraw.ImageDraw,
+    tw: DailyWeather,
+    x: int,
+    y: int,
+    w: int,
+    h: int,
+    font_tiny: ImageFont.ImageFont,
+) -> None:
+    """Draw a compact 24h temperature line + rain bars inside the left card."""
+    draw.line([(x, y), (x + w, y)], fill=0, width=1)
+    draw.text((x, y + 4), "24H TEMPERATUR & REGEN", font=font_tiny, fill=0)
+    if not tw.hourly_temps:
+        return
+
+    plot_x = x + 4
+    plot_y = y + 22
+    plot_w = w - 8
+    plot_h = h - 38
+
+    rain_map = {hr: (mm, prob) for hr, mm, prob in tw.hourly_rain}
+    bar_w = max(2, plot_w // 24 - 2)
+    for hr in range(24):
+        mm, prob = rain_map.get(hr, (0.0, 0))
+        if mm >= 0.1 or prob >= 40:
+            strength = min(1.0, max(prob / 100.0, mm / 2.0))
+            bh = max(4, int(plot_h * 0.65 * strength))
+            bx = plot_x + int(hr * plot_w / 23) - bar_w // 2
+            draw.rectangle([bx, plot_y + plot_h - bh, bx + bar_w, plot_y + plot_h], fill=0)
+
+    t_vals = [t for _, t in tw.hourly_temps]
+    t_lo = min(t_vals)
+    t_hi = max(t_vals)
+    span = max(1.0, t_hi - t_lo)
+    pts = []
+    for hr, temp in tw.hourly_temps:
+        px = plot_x + int(hr * plot_w / 23)
+        py = plot_y + plot_h - int(((temp - t_lo) / span) * (plot_h - 6)) - 3
+        pts.append((px, py))
+    if len(pts) >= 2:
+        draw.line(pts, fill=0, width=2)
+
+    draw.line([(plot_x, plot_y + plot_h), (plot_x + plot_w, plot_y + plot_h)], fill=0, width=1)
+    for label_hr in (0, 6, 12, 18, 24):
+        lx = plot_x + int(min(label_hr, 23) * plot_w / 23)
+        lbl = f"{label_hr:02d}"
+        lw = draw.textlength(lbl, font=font_tiny)
+        tx = min(max(plot_x, lx - lw // 2), plot_x + plot_w - lw)
+        draw.text((tx, plot_y + plot_h + 2), lbl, font=font_tiny, fill=0)
+
+
 def render_calendar(
     events: list[CalendarEvent],
     weather: dict[date, DailyWeather],
@@ -348,138 +441,106 @@ def render_calendar(
     hide_past_events: bool = True,
     output_path: Path = Path("calendar.png"),
 ) -> str:
-    """Render an asymmetric 800x480 1-bit monochrome E-Ink calendar + weather image."""
+    """Render Dashboard-style (Vorschlag 2) 800x480 1-bit monochrome E-Ink image."""
     img = Image.new("1", (width, height), 1)
     draw = ImageDraw.Draw(img)
 
-    font_header = load_font(18, bold=True)
+    font_header = load_font(17, bold=True)
     font_small = load_font(13, bold=False)
     font_small_bold = load_font(13, bold=True)
-    font_day_num = load_font(52, bold=True)
-    font_day_name = load_font(20, bold=True)
-    font_temp_big = load_font(28, bold=True)
-    font_section = load_font(14, bold=True)
+    font_temp_big = load_font(46, bold=True)
+    font_med = load_font(20, bold=True)
     font_event = load_font(15, bold=False)
-    font_event_bold = load_font(15, bold=True)
 
     today = now.date()
     tz = now.tzinfo or ZoneInfo("Europe/Berlin")
     kw = today.isocalendar().week
 
-    # --- Header bar ---
-    header_h = 40
+    # --- Top bar ---
+    header_h = 38
     draw.rectangle([0, 0, width, header_h], fill=0)
-    header_left = f"{MONTHS_DE[today.month - 1]} {today.year}  ·  KW {kw}"
-    right_parts = [p for p in [city, title, f"Stand {now.strftime('%H:%M')}"] if p]
+    header_left = f"{WEEKDAYS_DE[today.weekday()]}, {today.day:02d}. {MONTHS_DE[today.month - 1]} {today.year}"
+    right_parts = [p for p in [city, f"KW {kw}", now.strftime("%H:%M")] if p]
     header_right = "  ·  ".join(right_parts)
     draw.text((16, 9), header_left, font=font_header, fill=1)
     rw = draw.textlength(header_right, font=font_small)
-    draw.text((width - rw - 16, 12), header_right, font=font_small, fill=1)
+    draw.text((width - rw - 16, 11), header_right, font=font_small, fill=1)
 
-    # --- Asymmetric split: Left = Today (39%), Right = 6-Day Grid (61%) ---
-    split_x = int(width * 0.39)
-    draw.line([(split_x, header_h), (split_x, height)], fill=0, width=2)
+    # --- Top highlight banner: Next upcoming event ---
+    banner_y = 48
+    draw.rounded_rectangle([16, banner_y, width - 16, banner_y + 40], radius=6, outline=0, width=2)
+    draw.rectangle([22, banner_y + 6, 158, banner_y + 34], fill=0)
+    draw.text((30, banner_y + 12), "NÄCHSTER TERMIN", font=font_small_bold, fill=1)
 
-    left_pad = 16
-    left_max_w = split_x - 2 * left_pad
-    y = header_h + 10
-
-    # Big Date
-    day_str = f"{today.day:02d}"
-    draw.text((left_pad, y), day_str, font=font_day_num, fill=0)
-    day_x = left_pad + int(draw.textlength(day_str, font=font_day_num)) + 12
-    draw.text((day_x, y + 8), WEEKDAYS_DE[today.weekday()], font=font_day_name, fill=0)
-    draw.text((day_x, y + 34), f"{MONTHS_DE[today.month - 1]} {today.year}", font=font_small, fill=0)
-    y += 66
-
-    # Detailed Today Weather Box
-    today_w = weather.get(today)
-    if today_w:
-        box_h = 74
-        draw.rounded_rectangle([left_pad, y, split_x - left_pad, y + box_h], radius=6, outline=0, width=2)
-        draw_weather_icon(draw, today_w.icon, left_pad + 10, y + 10, size=34, fg=0)
-        temp_range = f"{round(today_w.temp_max)}° / {round(today_w.temp_min)}°"
-        draw.text((left_pad + 54, y + 6), temp_range, font=font_temp_big, fill=0)
-        details_1 = truncate_text(draw, today_w.description, font_small_bold, left_max_w - 20)
-        details_2 = f"Regen {today_w.precip_prob}%  ·  Wind {round(today_w.wind_max)} km/h"
-        draw.text((left_pad + 54, y + 39), details_1, font=font_small_bold, fill=0)
-        draw.text((left_pad + 12, y + 54), details_2, font=font_small, fill=0)
-        y += box_h + 12
+    upcoming = [ev for ev in events if ev.end > now and (not ev.all_day or ev.start.date() >= today)]
+    if upcoming:
+        nxt = upcoming[0]
+        delta_days = (nxt.start.date() - today).days
+        when = "Heute" if delta_days <= 0 else ("Morgen" if delta_days == 1 else f"in {delta_days} Tagen")
+        when_time = "ganztägig" if nxt.all_day else nxt.start.strftime("%H:%M")
+        msg = f"{when} ({when_time}):  {nxt.title}"
+        draw.text((170, banner_y + 10), truncate_text(draw, msg, font_med, width - 200), font=font_med, fill=0)
     else:
-        draw.line([(left_pad, y), (split_x - left_pad, y)], fill=0, width=1)
-        y += 10
+        draw.text((170, banner_y + 11), "Keine anstehenden Termine in den nächsten 7 Tagen", font=font_event, fill=0)
 
-    # Today's Events
-    draw.text((left_pad, y), "HEUTE", font=font_section, fill=0)
-    y += 22
+    # --- Left card: Weather + Week progress + Today + 24h Curve ---
+    lx, ly, lw, lh = 16, 100, 290, height - 116
+    draw.rounded_rectangle([lx, ly, lx + lw, ly + lh], radius=8, outline=0, width=2)
+    tw = weather.get(today)
+    if tw:
+        draw_weather_icon(draw, tw.icon, lx + 16, ly + 14, size=44, fg=0)
+        draw.text((lx + 72, ly + 10), f"{round(tw.temp_max)}°", font=font_temp_big, fill=0)
+        draw.text((lx + 146, ly + 16), f"Min {round(tw.temp_min)}° · Wind {round(tw.wind_max)} km/h", font=font_small_bold, fill=0)
+        draw.text((lx + 146, ly + 36), truncate_text(draw, tw.rain_window, font_small, lw - 158), font=font_small, fill=0)
+        draw.text((lx + 16, ly + 68), truncate_text(draw, tw.description, font_small_bold, lw - 32), font=font_small_bold, fill=0)
 
+        week_pct = (today.weekday() + 1) / 7.0
+        draw.text((lx + 16, ly + 92), f"Woche {int(week_pct * 100)}%", font=font_small, fill=0)
+        bar_x, bar_y, bar_w = lx + 100, ly + 96, 170
+        draw.rectangle([bar_x, bar_y, bar_x + bar_w, bar_y + 10], outline=0, width=1)
+        draw.rectangle([bar_x, bar_y, bar_x + int(bar_w * week_pct), bar_y + 10], fill=0)
+
+    draw.line([(lx + 14, ly + 118), (lx + lw - 14, ly + 118)], fill=0, width=1)
+    draw.text((lx + 16, ly + 126), "HEUTE", font=font_small_bold, fill=0)
+    chart_h = 84
+    chart_y = ly + lh - chart_h - 6
+    ey = ly + 148
     today_events = events_for_day(events, today, tz, now=now, hide_past=hide_past_events)
-    if not today_events:
-        draw.text((left_pad, y), "Keine anstehenden Termine", font=font_event, fill=0)
-    else:
-        for ev in today_events:
-            if y > height - 26:
-                draw.text((left_pad, y), "+ weitere Termine", font=font_small, fill=0)
-                break
-            if ev.all_day:
-                badge_text = truncate_text(draw, ev.title, font_small_bold, left_max_w - 12)
-                draw.rectangle([left_pad, y, split_x - left_pad, y + 22], fill=0)
-                draw.text((left_pad + 6, y + 3), badge_text, font=font_small_bold, fill=1)
-                y += 27
-            else:
-                draw.text((left_pad, y), ev.start.strftime("%H:%M"), font=font_event_bold, fill=0)
-                text_x = left_pad + 46
-                label = truncate_text(draw, ev.title, font_event, split_x - left_pad - text_x)
-                draw.text((text_x, y), label, font=font_event, fill=0)
-                y += 23
+    for ev in today_events[:5]:
+        if ey > chart_y - 24:
+            break
+        line = f"+ {ev.title}" if ev.all_day else f"{ev.start.strftime('%H:%M')}  {ev.title}"
+        draw.text((lx + 16, ey), truncate_text(draw, line, font_event, lw - 32), font=font_event, fill=0)
+        ey += 23
 
-    # --- Right Column: Next 6 Days (2x3 Compact Grid) ---
-    right_pad = 14
-    right_x0 = split_x + right_pad
-    right_w = width - split_x - 2 * right_pad
-    col_gap = 14
-    col_w = (right_w - col_gap) // 2
-    row_h = (height - header_h - 20) // 3
+    if tw:
+        draw_hourly_chart(draw, tw, lx + 14, chart_y, lw - 28, chart_h, load_font(11, bold=True))
 
+    # --- Right 6 cards (2x3) ---
+    rx0, ry0 = 320, 100
+    card_w = (width - rx0 - 16 - 12) // 2
+    card_h = (lh - 20) // 3
     for idx in range(6):
         day = today + timedelta(days=idx + 1)
-        col = idx % 2
-        row = idx // 2
-        bx = right_x0 + col * (col_w + col_gap)
-        by = header_h + 10 + row * row_h
+        col, row = idx % 2, idx // 2
+        cx = rx0 + col * (card_w + 12)
+        cy = ry0 + row * (card_h + 10)
+        draw.rounded_rectangle([cx, cy, cx + card_w, cy + card_h], radius=6, outline=0, width=1)
+        draw.rectangle([cx, cy, cx + card_w, cy + 24], fill=0)
+        lbl = f"{'Morgen · ' if idx == 0 else ''}{WEEKDAYS_SHORT_DE[day.weekday()]}, {day.day:02d}.{day.month:02d}."
+        draw.text((cx + 8, cy + 5), lbl, font=font_small_bold, fill=1)
 
-        # Day header bar with compact weather on the right
-        day_label = f"{WEEKDAYS_SHORT_DE[day.weekday()]}, {day.day:02d}.{day.month:02d}."
-        if idx == 0:
-            day_label = f"Morgen · {day_label}"
-        draw.rectangle([bx, by, bx + col_w, by + 22], fill=0)
-        draw.text((bx + 6, by + 4), day_label, font=font_small_bold, fill=1)
+        dw = weather.get(day)
+        if dw:
+            wt = f"{round(dw.temp_max)}°/{round(dw.temp_min)}°"
+            draw.text((cx + card_w - draw.textlength(wt, font=font_small_bold) - 8, cy + 5), wt, font=font_small_bold, fill=1)
 
-        day_w = weather.get(day)
-        if day_w:
-            w_str = f"{round(day_w.temp_max)}°/{round(day_w.temp_min)}°"
-            if day_w.precip_prob >= 40:
-                w_str += f" {day_w.precip_prob}%"
-            ww = draw.textlength(w_str, font=font_small)
-            draw.text((bx + col_w - ww - 6, by + 4), w_str, font=font_small, fill=1)
-
-        # Compact event list
-        ey = by + 28
-        day_events = events_for_day(events, day, tz)
-        if not day_events:
-            draw.text((bx + 2, ey), "– frei –", font=font_small, fill=0)
-        else:
-            max_lines = 4
-            for ev in day_events[:max_lines]:
-                prefix = "• " if ev.all_day else f"{ev.start.strftime('%H:%M')} "
-                line = truncate_text(draw, prefix + ev.title, font_small, col_w - 4)
-                draw.text((bx + 2, ey), line, font=font_small, fill=0)
-                ey += 19
-            if len(day_events) > max_lines:
-                draw.text((bx + 2, ey), f"+ {len(day_events) - max_lines} weitere", font=font_small, fill=0)
-
-        if row < 2:
-            draw.line([(bx, by + row_h - 6), (bx + col_w, by + row_h - 6)], fill=0, width=1)
+        dey = cy + 30
+        devs = events_for_day(events, day, tz)
+        for ev in devs[:3]:
+            t = f"+ {ev.title}" if ev.all_day else f"{ev.start.strftime('%H:%M')} {ev.title}"
+            draw.text((cx + 8, dey), truncate_text(draw, t, font_small, card_w - 16), font=font_small, fill=0)
+            dey += 20
 
     img.save(output_path)
     return hashlib.sha256(img.tobytes()).hexdigest()
