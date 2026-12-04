@@ -9,6 +9,8 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import textwrap
+import xml.etree.ElementTree as ET
 from zoneinfo import ZoneInfo
 
 import holidays
@@ -128,6 +130,81 @@ def fetch_events(ical_urls: list[str], start_day: date, days: int, tz: ZoneInfo)
 
     events.sort(key=lambda e: (e.start, not e.all_day, e.title.lower()))
     return events
+
+
+FALLBACK_QUOTES = [
+    "Der Weg ist das Ziel. – Konfuzius",
+    "Jeder Tag ist ein neuer Anfang.",
+    "Wer aufhört, besser zu werden, hat aufgehört, gut zu sein. – Philip Rosenthal",
+    "Glück ist das Einzige, das sich verdoppelt, wenn man es teilt. – Albert Schweitzer",
+]
+
+
+def fetch_daily_quote(today: date, cache_path: Path) -> str:
+    """Fetch one German quote of the day from zitat-service.de and cache it per date."""
+    if cache_path.exists():
+        try:
+            cached = json.loads(cache_path.read_text(encoding="utf-8"))
+            if cached.get("date") == today.isoformat() and cached.get("quote"):
+                return str(cached["quote"])
+        except (json.JSONDecodeError, KeyError):
+            pass
+
+    for _ in range(3):
+        try:
+            resp = requests.get(
+                "https://api.zitat-service.de/v1/quote?language=de",
+                timeout=8,
+            )
+            resp.raise_for_status()
+            data = resp.json()
+            q = str(data.get("quote", "")).strip()
+            author = str(data.get("authorName", "")).strip()
+            if q and len(q) <= 135:
+                full = f"„{q}“ – {author}" if author else f"„{q}“"
+                cache_path.write_text(
+                    json.dumps({"date": today.isoformat(), "quote": full}, ensure_ascii=False),
+                    encoding="utf-8",
+                )
+                return full
+        except Exception:
+            break
+
+    return FALLBACK_QUOTES[today.toordinal() % len(FALLBACK_QUOTES)]
+
+
+def fetch_special_day(today: date, cache_path: Path) -> str:
+    """Fetch today's unofficial/curious day name from kuriose-feiertage.de RSS feed."""
+    if cache_path.exists():
+        try:
+            cached = json.loads(cache_path.read_text(encoding="utf-8"))
+            if cached.get("date") == today.isoformat() and cached.get("title"):
+                return str(cached["title"])
+        except (json.JSONDecodeError, KeyError):
+            pass
+
+    date_token = f"{today.day}. {MONTHS_DE[today.month - 1]}"
+    try:
+        resp = requests.get(
+            "https://www.kuriose-feiertage.de/feed/",
+            headers={"User-Agent": "eink-kalender/1.0"},
+            timeout=10,
+        )
+        resp.raise_for_status()
+        root = ET.fromstring(resp.content)
+        titles = [item.findtext("title", "").strip() for item in root.findall(".//item")]
+        chosen = next((t for t in titles if date_token in t), titles[0] if titles else "")
+        for sep in (" – ", " - ", " oder: ", f" am {date_token}"):
+            if sep in chosen:
+                chosen = chosen.split(sep, 1)[0].strip()
+        if chosen:
+            cache_path.write_text(
+                json.dumps({"date": today.isoformat(), "title": chosen}, ensure_ascii=False),
+                encoding="utf-8",
+            )
+        return chosen
+    except Exception:
+        return ""
 
 
 def build_holiday_events(start_day: date, days: int, tz: ZoneInfo, subdiv: str | None) -> list[CalendarEvent]:
@@ -439,6 +516,8 @@ def render_calendar(
     title: str = "Wochenkalender",
     city: str = "",
     hide_past_events: bool = True,
+    special_day: str = "",
+    daily_quote: str = "",
     output_path: Path = Path("calendar.png"),
 ) -> str:
     """Render Dashboard-style (Vorschlag 2) 800x480 1-bit monochrome E-Ink image."""
@@ -469,8 +548,11 @@ def render_calendar(
     # --- Top highlight banner: Next upcoming event ---
     banner_y = 48
     draw.rounded_rectangle([16, banner_y, width - 16, banner_y + 40], radius=6, outline=0, width=2)
-    draw.rectangle([22, banner_y + 6, 158, banner_y + 34], fill=0)
-    draw.text((30, banner_y + 12), "NÄCHSTER TERMIN", font=font_small_bold, fill=1)
+    badge_text = "NÄCHSTER TERMIN"
+    badge_w = int(draw.textlength(badge_text, font=font_small_bold)) + 16
+    draw.rectangle([22, banner_y + 6, 22 + badge_w, banner_y + 34], fill=0)
+    draw.text((30, banner_y + 12), badge_text, font=font_small_bold, fill=1)
+    msg_x = 22 + badge_w + 12
 
     upcoming = [ev for ev in events if ev.end > now and (not ev.all_day or ev.start.date() >= today)]
     if upcoming:
@@ -479,51 +561,64 @@ def render_calendar(
         when = "Heute" if delta_days <= 0 else ("Morgen" if delta_days == 1 else f"in {delta_days} Tagen")
         when_time = "ganztägig" if nxt.all_day else nxt.start.strftime("%H:%M")
         msg = f"{when} ({when_time}):  {nxt.title}"
-        draw.text((170, banner_y + 10), truncate_text(draw, msg, font_med, width - 200), font=font_med, fill=0)
+        draw.text((msg_x, banner_y + 10), truncate_text(draw, msg, font_med, width - msg_x - 24), font=font_med, fill=0)
     else:
-        draw.text((170, banner_y + 11), "Keine anstehenden Termine in den nächsten 7 Tagen", font=font_event, fill=0)
+        draw.text((msg_x, banner_y + 11), "Keine anstehenden Termine in den nächsten 7 Tagen", font=font_event, fill=0)
 
-    # --- Left card: Weather + Week progress + Today + 24h Curve ---
-    lx, ly, lw, lh = 16, 100, 290, height - 116
+    # --- Left card: Weather + Today + Special Day + Quote + 24h Curve ---
+    lx, ly, lw, lh = 16, 100, 350, height - 116
     draw.rounded_rectangle([lx, ly, lx + lw, ly + lh], radius=8, outline=0, width=2)
     tw = weather.get(today)
     if tw:
         draw_weather_icon(draw, tw.icon, lx + 16, ly + 14, size=44, fg=0)
         draw.text((lx + 72, ly + 10), f"{round(tw.temp_max)}°", font=font_temp_big, fill=0)
-        draw.text((lx + 146, ly + 16), f"Min {round(tw.temp_min)}° · Wind {round(tw.wind_max)} km/h", font=font_small_bold, fill=0)
-        draw.text((lx + 146, ly + 36), truncate_text(draw, tw.rain_window, font_small, lw - 158), font=font_small, fill=0)
-        draw.text((lx + 16, ly + 68), truncate_text(draw, tw.description, font_small_bold, lw - 32), font=font_small_bold, fill=0)
+        meta_x = lx + 146
+        meta_w = lx + lw - meta_x - 12
+        draw.text((meta_x, ly + 16), truncate_text(draw, f"Min {round(tw.temp_min)}° · Wind {round(tw.wind_max)} km/h", font_small_bold, meta_w), font=font_small_bold, fill=0)
+        draw.text((meta_x, ly + 36), truncate_text(draw, tw.rain_window, font_small, meta_w), font=font_small, fill=0)
+        day_weather_line = f"{tw.description} · Regen heute {tw.precip_prob}%"
+        draw.text((lx + 16, ly + 68), truncate_text(draw, day_weather_line, font_small_bold, lw - 32), font=font_small_bold, fill=0)
 
-        week_pct = (today.weekday() + 1) / 7.0
-        draw.text((lx + 16, ly + 92), f"Woche {int(week_pct * 100)}%", font=font_small, fill=0)
-        bar_x, bar_y, bar_w = lx + 100, ly + 96, 170
-        draw.rectangle([bar_x, bar_y, bar_x + bar_w, bar_y + 10], outline=0, width=1)
-        draw.rectangle([bar_x, bar_y, bar_x + int(bar_w * week_pct), bar_y + 10], fill=0)
+    draw.line([(lx + 14, ly + 92), (lx + lw - 14, ly + 92)], fill=0, width=1)
+    draw.text((lx + 16, ly + 100), "HEUTE", font=font_small_bold, fill=0)
 
-    draw.line([(lx + 14, ly + 118), (lx + lw - 14, ly + 118)], fill=0, width=1)
-    draw.text((lx + 16, ly + 126), "HEUTE", font=font_small_bold, fill=0)
-    chart_h = 84
+    chart_h = 70
     chart_y = ly + lh - chart_h - 6
-    ey = ly + 148
+    quote_lines = textwrap.wrap(daily_quote, width=48)[:3] if daily_quote else []
+    quote_h = (len(quote_lines) * 16 + 8) if quote_lines else 0
+    special_h = 20 if special_day else 0
+    footer_top = chart_y - quote_h - special_h - 6
+
+    ey = ly + 122
     today_events = events_for_day(events, today, tz, now=now, hide_past=hide_past_events)
-    for ev in today_events[:5]:
-        if ey > chart_y - 24:
+    for ev in today_events[:4]:
+        if ey > footer_top - 22:
             break
         line = f"+ {ev.title}" if ev.all_day else f"{ev.start.strftime('%H:%M')}  {ev.title}"
         draw.text((lx + 16, ey), truncate_text(draw, line, font_event, lw - 32), font=font_event, fill=0)
-        ey += 23
+        ey += 22
+
+    fy = footer_top
+    if special_day or quote_lines:
+        draw.line([(lx + 14, fy - 4), (lx + lw - 14, fy - 4)], fill=0, width=1)
+    if special_day:
+        draw.text((lx + 16, fy), truncate_text(draw, f"Tag: {special_day}", font_small_bold, lw - 32), font=font_small_bold, fill=0)
+        fy += special_h
+    for q_line in quote_lines:
+        draw.text((lx + 16, fy), truncate_text(draw, q_line, font_small, lw - 32), font=font_small, fill=0)
+        fy += 16
 
     if tw:
         draw_hourly_chart(draw, tw, lx + 14, chart_y, lw - 28, chart_h, load_font(11, bold=True))
 
-    # --- Right 6 cards (2x3) ---
-    rx0, ry0 = 320, 100
-    card_w = (width - rx0 - 16 - 12) // 2
+    # --- Right 6 cards (2x3 compressed) ---
+    rx0, ry0 = 378, 100
+    card_w = (width - rx0 - 16 - 10) // 2
     card_h = (lh - 20) // 3
     for idx in range(6):
         day = today + timedelta(days=idx + 1)
         col, row = idx % 2, idx // 2
-        cx = rx0 + col * (card_w + 12)
+        cx = rx0 + col * (card_w + 10)
         cy = ry0 + row * (card_h + 10)
         draw.rounded_rectangle([cx, cy, cx + card_w, cy + card_h], radius=6, outline=0, width=1)
         draw.rectangle([cx, cy, cx + card_w, cy + 24], fill=0)
@@ -666,6 +761,8 @@ def main() -> None:
         )
         mode = "LIVE"
 
+    special_day = fetch_special_day(now.date(), Path("special_day_cache.json"))
+    daily_quote = fetch_daily_quote(now.date(), Path("quote_cache.json"))
     img_hash = render_calendar(
         events,
         weather,
@@ -675,6 +772,8 @@ def main() -> None:
         title=title,
         city=city,
         hide_past_events=hide_past,
+        special_day=special_day,
+        daily_quote=daily_quote,
         output_path=output,
     )
     changed = update_status_file(Path("status.json"), img_hash, now, refresh_hour)
