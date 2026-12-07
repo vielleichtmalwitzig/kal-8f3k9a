@@ -545,25 +545,17 @@ def render_calendar(
     rw = draw.textlength(header_right, font=font_small)
     draw.text((width - rw - 16, 11), header_right, font=font_small, fill=1)
 
-    # --- Top highlight banner: Next upcoming event ---
+    # --- Top highlight banner: Special Day of the Day ---
     banner_y = 48
     draw.rounded_rectangle([16, banner_y, width - 16, banner_y + 40], radius=6, outline=0, width=2)
-    badge_text = "NÄCHSTER TERMIN"
+    badge_text = "BESONDERER TAG"
     badge_w = int(draw.textlength(badge_text, font=font_small_bold)) + 16
     draw.rectangle([22, banner_y + 6, 22 + badge_w, banner_y + 34], fill=0)
     draw.text((30, banner_y + 12), badge_text, font=font_small_bold, fill=1)
     msg_x = 22 + badge_w + 12
 
-    upcoming = [ev for ev in events if ev.end > now and (not ev.all_day or ev.start.date() >= today)]
-    if upcoming:
-        nxt = upcoming[0]
-        delta_days = (nxt.start.date() - today).days
-        when = "Heute" if delta_days <= 0 else ("Morgen" if delta_days == 1 else f"in {delta_days} Tagen")
-        when_time = "ganztägig" if nxt.all_day else nxt.start.strftime("%H:%M")
-        msg = f"{when} ({when_time}):  {nxt.title}"
-        draw.text((msg_x, banner_y + 10), truncate_text(draw, msg, font_med, width - msg_x - 24), font=font_med, fill=0)
-    else:
-        draw.text((msg_x, banner_y + 11), "Keine anstehenden Termine in den nächsten 7 Tagen", font=font_event, fill=0)
+    banner_msg = special_day if special_day else f"KW {kw} · {MONTHS_DE[today.month - 1]} {today.year}"
+    draw.text((msg_x, banner_y + 10), truncate_text(draw, banner_msg, font_med, width - msg_x - 24), font=font_med, fill=0)
 
     # --- Left card: Weather + Today + Special Day + Quote + 24h Curve ---
     lx, ly, lw, lh = 16, 100, 350, height - 116
@@ -584,10 +576,9 @@ def render_calendar(
 
     chart_h = 70
     chart_y = ly + lh - chart_h - 6
-    quote_lines = textwrap.wrap(daily_quote, width=48)[:3] if daily_quote else []
+    quote_lines = textwrap.wrap(daily_quote, width=44)[:4] if daily_quote else []
     quote_h = (len(quote_lines) * 16 + 8) if quote_lines else 0
-    special_h = 20 if special_day else 0
-    footer_top = chart_y - quote_h - special_h - 6
+    footer_top = chart_y - quote_h - 6
 
     ey = ly + 122
     today_events = events_for_day(events, today, tz, now=now, hide_past=hide_past_events)
@@ -599,11 +590,8 @@ def render_calendar(
         ey += 22
 
     fy = footer_top
-    if special_day or quote_lines:
+    if quote_lines:
         draw.line([(lx + 14, fy - 4), (lx + lw - 14, fy - 4)], fill=0, width=1)
-    if special_day:
-        draw.text((lx + 16, fy), truncate_text(draw, f"Tag: {special_day}", font_small_bold, lw - 32), font=font_small_bold, fill=0)
-        fy += special_h
     for q_line in quote_lines:
         draw.text((lx + 16, fy), truncate_text(draw, q_line, font_small, lw - 32), font=font_small, fill=0)
         fy += 16
@@ -622,7 +610,7 @@ def render_calendar(
         cy = ry0 + row * (card_h + 10)
         draw.rounded_rectangle([cx, cy, cx + card_w, cy + card_h], radius=6, outline=0, width=1)
         draw.rectangle([cx, cy, cx + card_w, cy + 24], fill=0)
-        lbl = f"{'Morgen · ' if idx == 0 else ''}{WEEKDAYS_SHORT_DE[day.weekday()]}, {day.day:02d}.{day.month:02d}."
+        lbl = f"Morgen, {day.day:02d}.{day.month:02d}." if idx == 0 else f"{WEEKDAYS_SHORT_DE[day.weekday()]}, {day.day:02d}.{day.month:02d}."
         draw.text((cx + 8, cy + 5), lbl, font=font_small_bold, fill=1)
 
         dw = weather.get(day)
