@@ -465,31 +465,25 @@ def draw_hourly_chart(
     h: int,
     font_tiny: ImageFont.ImageFont,
 ) -> None:
-    """Draw a compact 24h temperature line + rain bars inside the left card."""
+    """Draw a clean 24h temperature curve with min/max labels inside the left card."""
     draw.line([(x, y), (x + w, y)], fill=0, width=1)
-    draw.text((x, y + 4), "24H TEMPERATUR & REGEN", font=font_tiny, fill=0)
     if not tw.hourly_temps:
+        draw.text((x, y + 4), "24H TEMPERATUR", font=font_tiny, fill=0)
         return
+
+    t_vals = [t for _, t in tw.hourly_temps]
+    t_lo = min(t_vals)
+    t_hi = max(t_vals)
+    span = max(1.0, t_hi - t_lo)
+
+    header_txt = f"24H TEMPERATUR  ({round(t_lo)}° – {round(t_hi)}°)"
+    draw.text((x, y + 4), header_txt, font=font_tiny, fill=0)
 
     plot_x = x + 4
     plot_y = y + 22
     plot_w = w - 8
     plot_h = h - 38
 
-    rain_map = {hr: (mm, prob) for hr, mm, prob in tw.hourly_rain}
-    bar_w = max(2, plot_w // 24 - 2)
-    for hr in range(24):
-        mm, prob = rain_map.get(hr, (0.0, 0))
-        if mm >= 0.1 or prob >= 40:
-            strength = min(1.0, max(prob / 100.0, mm / 2.0))
-            bh = max(4, int(plot_h * 0.65 * strength))
-            bx = plot_x + int(hr * plot_w / 23) - bar_w // 2
-            draw.rectangle([bx, plot_y + plot_h - bh, bx + bar_w, plot_y + plot_h], fill=0)
-
-    t_vals = [t for _, t in tw.hourly_temps]
-    t_lo = min(t_vals)
-    t_hi = max(t_vals)
-    span = max(1.0, t_hi - t_lo)
     pts = []
     for hr, temp in tw.hourly_temps:
         px = plot_x + int(hr * plot_w / 23)
